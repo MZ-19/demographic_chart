@@ -1,0 +1,320 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Chart Builder</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
+<style>
+:root{color-scheme:light;--bg:#f4f5f7;--card:#ffffff;--fg:#111827;--muted:#6b7280;--line:#d9dde3;--accent:#1c4b82;}
+@media (prefers-color-scheme: dark){:root:not([data-theme="light"]){color-scheme:dark;--bg:#14161a;--card:#1d2024;--fg:#e8eaed;--muted:#9aa0a6;--line:#343a42;--accent:#5b9bd5;}}
+:root[data-theme="dark"]{color-scheme:dark;--bg:#14161a;--card:#1d2024;--fg:#e8eaed;--muted:#9aa0a6;--line:#343a42;--accent:#5b9bd5;}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font-family:system-ui,-apple-system,"Segoe UI",Roboto,Arial,sans-serif;padding:env(safe-area-inset-top,0px) 16px env(safe-area-inset-bottom,0px)}
+main{max-width:1000px;margin:0 auto;padding:24px 0 48px}
+h1{font-size:24px;margin:0 0 4px}
+.sub{color:var(--muted);margin:0 0 20px;font-size:14px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:16px;margin-bottom:20px}
+.row{display:flex;gap:12px;flex-wrap:wrap}
+textarea{flex:1 1 420px;min-height:220px;resize:vertical;font:13px/1.5 ui-monospace,Menlo,Consolas,monospace;background:var(--bg);color:var(--fg);border:1px solid var(--line);border-radius:8px;padding:10px;white-space:pre}
+.side{display:flex;flex-direction:column;gap:8px;min-width:180px}
+button,.upload{font:inherit;font-size:14px;padding:9px 14px;border-radius:8px;border:1px solid var(--accent);background:var(--accent);color:#fff;cursor:pointer;text-align:center}
+button.ghost,.upload{background:transparent;color:var(--accent)}
+.upload{display:block;position:relative;overflow:hidden}
+.upload input{position:absolute;inset:0;opacity:0;cursor:pointer}
+#msg{font-size:13px;color:var(--muted);margin-top:10px;min-height:18px}
+#msg.error{color:#c0392b}
+.chead{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:12px}
+.chead h2{font-size:16px;margin:0}
+.chead .btns{display:flex;gap:8px}
+.chead button{padding:6px 10px;font-size:13px}
+.chart{background:#ffffff;border-radius:8px;overflow-x:auto}
+.chart svg{display:block;width:100%;height:auto;min-width:640px}
+</style>
+</head>
+<body>
+<main>
+  <h1>Chart Builder</h1>
+  <p class="sub">Paste rows from Excel (Category, Response, Count) or upload a file. Both chart styles are generated from the same data.</p>
+
+  <section class="card">
+    <div class="row">
+      <textarea id="input" placeholder="Paste Excel rows here (Category, Response, Count)" spellcheck="false"></textarea>
+      <div class="side">
+        <label class="upload">Upload .xlsx / .csv
+          <input type="file" id="file" accept=".xlsx,.xls,.csv,.tsv,.txt">
+        </label>
+        <button id="build">Build charts</button>
+        <button id="sample" class="ghost">Load sample</button>
+        <button id="clear" class="ghost">Clear</button>
+      </div>
+    </div>
+    <div id="msg" role="status"></div>
+  </section>
+
+  <div id="output"></div>
+</main>
+
+<script>
+const PALETTE = ['#1f7ae0', '#7ab83a', '#7a2e8f', '#e25d1b', '#3ba59b', '#3b4c7d'];
+
+const SAMPLE = [
+  "Category\tResponse\tCount",
+  "Gender\tMale\t17", "Gender\tFemale\t3",
+  "Age\t15–20 years\t4", "Age\t21–30 years\t8", "Age\t31–40 years\t5", "Age\t41–55 years\t3",
+  "Education\t8th–10th Grade\t6", "Education\t11th–12th Grade\t11", "Education\tBachelor’s Degree\t3",
+  "Theological Training\tDiploma\t12", "Theological Training\tBachelor’s Degree\t6", "Theological Training\tMaster’s Degree\t2",
+  "Nature of Ministry\tLeaders\t5", "Nature of Ministry\tPastors\t7", "Nature of Ministry\tMissionaries\t5", "Nature of Ministry\tEvangelists\t3",
+  "Ministry Experience\t1–5 Years\t3", "Ministry Experience\t6–10 Years\t6", "Ministry Experience\t11–20 Years\t7", "Ministry Experience\t21 Years and Above\t4"
+].join("\n");
+
+let current = null;
+const input = document.getElementById('input');
+const msgEl = document.getElementById('msg');
+const output = document.getElementById('output');
+
+function msg(text, isError = false) {
+  msgEl.textContent = text;
+  msgEl.className = isError ? 'error' : '';
+}
+
+function esc(s) {
+  return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+}
+
+function splitLine(line, d) {
+  const out = [];
+  let cur = '', quoted = false;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (ch === '"') {
+      if (quoted && line[i + 1] === '"') { cur += '"'; i++; }
+      else quoted = !quoted;
+    } else if (ch === d && !quoted) {
+      out.push(cur); cur = '';
+    } else cur += ch;
+  }
+  out.push(cur);
+  return out;
+}
+
+function parseText(text) {
+  const lines = text.split(/\r?\n/).filter(l => l.trim() !== '');
+  if (!lines.length) return [];
+  const d = lines[0].includes('\t') ? '\t' : ',';
+  return lines.map(l => splitLine(l, d));
+}
+
+function buildGroups(rows) {
+  const clean = rows
+    .map(r => (r || []).map(c => String(c ?? '').trim()))
+    .filter(r => r.some(c => c !== ''));
+  if (!clean.length) throw new Error('No data found. Paste rows or upload a file first.');
+
+  const isNum = s => s !== '' && isFinite(Number(String(s).replace(/,/g, '')));
+  const start = isNum(clean[0][2] || '') ? 0 : 1; // skip header row if present
+
+  const groups = new Map();
+  let skipped = 0, rowsUsed = 0;
+  for (const r of clean.slice(start)) {
+    const [cat, label, val] = r;
+    const v = Number(String(val || '').replace(/,/g, ''));
+    if (!cat || !label || !isFinite(v)) { skipped++; continue; }
+    if (!groups.has(cat)) groups.set(cat, { name: cat, items: [] });
+    groups.get(cat).items.push({ label, value: v });
+    rowsUsed++;
+  }
+  if (!groups.size) throw new Error('Could not find rows in the form Category, Response, Count.');
+  msg(`Loaded ${rowsUsed} rows across ${groups.size} categories` + (skipped ? ` (${skipped} skipped)` : '') + '.');
+  return [...groups.values()];
+}
+
+function niceStep(max) {
+  const raw = max / 9;
+  const p = Math.pow(10, Math.floor(Math.log10(raw)));
+  const n = raw / p;
+  return (n <= 1 ? 1 : n <= 2 ? 2 : n <= 5 ? 5 : 10) * p;
+}
+
+function wrapTitle(t) {
+  const u = t.toUpperCase();
+  if (u.length <= 12 || !u.includes(' ')) return [u];
+  const words = u.split(' ');
+  let best = 1, bestDiff = Infinity;
+  for (let i = 1; i < words.length; i++) {
+    const a = words.slice(0, i).join(' ').length;
+    const b = words.slice(i).join(' ').length;
+    if (Math.abs(a - b) < bestDiff) { bestDiff = Math.abs(a - b); best = i; }
+  }
+  return [words.slice(0, best).join(' '), words.slice(best).join(' ')];
+}
+
+function svgFor(groups, style) {
+  const tall = style.endsWith('-tall');
+  const TITLE_X = 12, BAR_X = 300, BAR_W = tall ? 520 : 820, ROW = tall ? 34 : 26, BAR_H = tall ? 18 : 15, GAP = tall ? 24 : 18, TOP = 44, BOT = 18;
+  const maxVal = Math.max(...groups.flatMap(g => g.items.map(i => i.value)));
+  const step = niceStep(maxVal);
+  const axisMax = Math.ceil(maxVal / step) * step;
+  const xOf = v => BAR_X + (v / axisMax) * BAR_W;
+  const rowCount = groups.reduce((n, g) => n + g.items.length, 0);
+  const h = TOP + rowCount * ROW + groups.length * GAP + BOT;
+  const w = BAR_X + BAR_W + 60;
+  const parts = [];
+
+  // Axis and gridlines
+  for (let t = 0; t <= axisMax; t += step) {
+    const x = xOf(t);
+    parts.push(`<line x1="${x}" x2="${x}" y1="${TOP - 6}" y2="${h - BOT}" stroke="#e3e6ea"/>`);
+    parts.push(`<text x="${x}" y="${TOP - 12}" text-anchor="middle" font-size="12" fill="#8a8f98">${t}</text>`);
+  }
+
+  let y = TOP;
+  groups.forEach((g, gi) => {
+    const color = style.startsWith('mono') ? '#1c4b82' : PALETTE[gi % PALETTE.length];
+    const gh = g.items.length * ROW;
+    const cy = y + gh / 2;
+
+    wrapTitle(g.name).forEach((ln, k, arr) => {
+      const ty = cy + (k - (arr.length - 1) / 2) * 18;
+      parts.push(`<text x="${TITLE_X}" y="${ty}" dominant-baseline="middle" font-size="15" font-weight="700" fill="#111827">${esc(ln)}</text>`);
+    });
+
+    g.items.forEach((it, ii) => {
+      const ry = y + ii * ROW + ROW / 2;
+      const bx = xOf(it.value);
+      parts.push(`<text x="${BAR_X - 10}" y="${ry}" text-anchor="end" dominant-baseline="middle" font-size="14" fill="#222">${esc(it.label)}</text>`);
+      parts.push(`<rect x="${BAR_X}" y="${ry - BAR_H / 2}" width="${bx - BAR_X}" height="${BAR_H}" rx="4" fill="${color}"/>`);
+      parts.push(`<text x="${bx + 6}" y="${ry}" dominant-baseline="middle" font-size="14" fill="#222">${it.value}</text>`);
+    });
+
+    y += gh + GAP / 2;
+    if (gi < groups.length - 1) {
+      parts.push(`<line x1="${TITLE_X}" x2="${w - 12}" y1="${y}" y2="${y}" stroke="#e3e6ea"/>`);
+    }
+    y += GAP / 2;
+  });
+
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="${h}" viewBox="0 0 ${w} ${h}" font-family="Arial, Helvetica, sans-serif"><rect width="100%" height="100%" fill="#ffffff"/>${parts.join('')}</svg>`;
+  return { svg, w, h };
+}
+
+function saveBlob(blob, name) {
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = name;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+}
+
+function download(style, fmt) {
+  if (!current) return;
+  const { svg, w, h } = svgFor(current, style);
+  const name = `chart-${style}`;
+  if (fmt === 'svg') {
+    saveBlob(new Blob([svg], { type: 'image/svg+xml' }), name + '.svg');
+    return;
+  }
+  const img = new Image();
+  img.onload = () => {
+    const scale = 2;
+    const c = document.createElement('canvas');
+    c.width = w * scale; c.height = h * scale;
+    const ctx = c.getContext('2d');
+    ctx.scale(scale, scale);
+    ctx.drawImage(img, 0, 0, w, h);
+    c.toBlob(b => saveBlob(b, name + '.png'), 'image/png');
+  };
+  img.src = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svg);
+}
+
+function render() {
+  output.innerHTML = '';
+  [
+    ['mono', 'Single color (landscape)'],
+    ['multi', 'Multi-color (landscape)'],
+    ['mono-tall', 'Single color (vertical)'],
+    ['multi-tall', 'Multi-color (vertical)']
+  ].forEach(([style, title]) => {
+    const card = document.createElement('section');
+    card.className = 'card';
+    card.innerHTML = `
+      <div class="chead">
+        <h2>${title}</h2>
+        <div class="btns">
+          <button class="ghost" data-s="${style}" data-f="svg">Download SVG</button>
+          <button data-s="${style}" data-f="png">Download PNG</button>
+        </div>
+      </div>
+      <div class="chart">${svgFor(current, style).svg}</div>`;
+    output.appendChild(card);
+  });
+  output.querySelectorAll('button[data-s]').forEach(b => {
+    b.addEventListener('click', () => download(b.dataset.s, b.dataset.f));
+  });
+}
+
+function build(rows) {
+  try {
+    current = buildGroups(rows);
+    render();
+  } catch (e) {
+    current = null;
+    output.innerHTML = '';
+    msg(e.message, true);
+  }
+}
+
+document.getElementById('build').addEventListener('click', () => build(parseText(input.value)));
+
+document.getElementById('sample').addEventListener('click', () => {
+  input.value = SAMPLE;
+  build(parseText(SAMPLE));
+});
+
+document.getElementById('clear').addEventListener('click', () => {
+  input.value = '';
+  current = null;
+  output.innerHTML = '';
+  msg('');
+});
+
+document.getElementById('file').addEventListener('change', e => {
+  const f = e.target.files[0];
+  if (!f) return;
+  const reader = new FileReader();
+  if (/\.(csv|tsv|txt)$/i.test(f.name)) {
+    reader.onload = () => {
+      input.value = reader.result;
+      build(parseText(reader.result));
+    };
+    reader.readAsText(f);
+  } else {
+    if (typeof XLSX === 'undefined') {
+      msg('The Excel reader failed to load. Paste the data instead, or upload a CSV.', true);
+      e.target.value = '';
+      return;
+    }
+    reader.onload = () => {
+      try {
+        const wb = XLSX.read(new Uint8Array(reader.result), { type: 'array' });
+        const ws = wb.Sheets[wb.SheetNames[0]];
+        const rows = XLSX.utils.sheet_to_json(ws, { header: 1, defval: '', blankrows: false });
+        input.value = rows.map(r => r.join('\t')).join('\n');
+        build(rows);
+      } catch (err) {
+        msg('Could not read that file.', true);
+      }
+    };
+    reader.readAsArrayBuffer(f);
+  }
+  e.target.value = '';
+});
+
+// Show the sample on load
+input.value = SAMPLE;
+build(parseText(SAMPLE));
+</script>
+</body>
+</html>
